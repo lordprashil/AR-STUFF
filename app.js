@@ -1,17 +1,5 @@
 import { FilesetResolver, HandLandmarker } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
 
-/* =====================================================================
-   LORD CURSED ENERGY V3 — app.js (rev 2: tracker architecture)
-
-   Structure:
-   1. PURE GESTURE ENGINE  — no DOM. Landmark features, pose classifier,
-      temporal stabilizer. Covered by node tests in test/engine.test.mjs.
-   2. Browser runtime       — tracker, camera, canvas mapping, state wiring.
-   3. Effects               — anime VFX (unchanged visual language).
-   ===================================================================== */
-
-// ==== BEGIN PURE ENGINE (no DOM access; extracted and unit-tested) ====
-
 const CONFIG = Object.freeze({
   // MediaPipe model and runtime
   wasmPath: "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm",
