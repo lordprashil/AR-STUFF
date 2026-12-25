@@ -16,10 +16,11 @@ const a = src.indexOf("// ==== BEGIN PURE ENGINE");
 const b = src.indexOf("// ==== END PURE ENGINE ====");
 if (a < 0 || b < 0) throw new Error("engine markers not found in app.js");
 fs.writeFileSync(OUT, src.slice(a, b) +
-  "\nexport { CONFIG, G, GNAME, createFeatures, analyzeHand, classifyPose, PoseStabilizer, buildPixels, createPixelBuffer, isPlausibleHand };\n");
+  "\nexport { CONFIG, G, GNAME, createFeatures, analyzeHand, classifyPose, PoseStabilizer, buildPixels, createPixelBuffer, isPlausibleHand, palmCentreP, isHorizontalPalm, secondHandZone, ChargeMeter, pinchRatio, forwardTilt, isCrossedFingers };\n");
 const E = await import(OUT);
 const { G, GNAME, CONFIG } = E;
 const CURLED = 240, PARTIAL = 100;
+const CURLED_ARR = () => [CURLED, CURLED, CURLED, CURLED];
 
 const VW = 640, VH = 480;
 
@@ -163,8 +164,8 @@ for (const [name, p] of Object.entries(CANON)) {
   expectRaw(`canon:${name}`, buildHand({ curls: p.curls, thumbCurl: p.thumbCurl }), p.want);
 }
 
-// Separated index and middle must NOT be purple.
-expectRaw("purple-separated (splay 25deg)", buildHand({ curls: [0, 0, CURLED, CURLED], splay: [25, 0, 0, 0], thumbCurl: CURLED }), G.NONE);
+// Index and middle apart (not joined) is RED, reached from Blue by lifting the middle finger. Never PURPLE.
+expectRaw("index-middle-apart -> red", buildHand({ curls: [0, 0, CURLED, CURLED], splay: [25, 0, 0, 0], thumbCurl: CURLED }), G.RED);
 // Joined but with a visible splay gap of zero must still be purple.
 expectRaw("purple-joined-tight", buildHand({ curls: [0, 0, CURLED, CURLED], thumbCurl: CURLED }), G.PURPLE);
 
@@ -188,9 +189,8 @@ for (let mask = 0; mask < 16; mask++) {
     expectRaw(`gojo mask=${mask.toString(2).padStart(4, "0")} thumb=${thumbExt}`, lm, wantGojo, "gojo");
 
     // Shuriken expectations: ONLY open palm with thumb. Single finger must never fire.
-    let wantShur = G.NONE;
-    if (mask === 0) wantShur = G.FIST;
-    else if (mask === 15 && thumbExt) wantShur = G.SHURIKEN;
+    let wantShur = G.NONE;                       // shuriken mode: fists, blue, red, purple never fire
+    if (mask === 15 && thumbExt) wantShur = G.SHURIKEN;
     expectRaw(`shuriken mask=${mask.toString(2).padStart(4, "0")} thumb=${thumbExt}`, lm, wantShur, "shuriken");
   }
 }
@@ -329,6 +329,135 @@ function feed(st, seq) {
   else stabFailures.push(`5h release: ${JSON.stringify(ev)}`);
 }
 failures.push(...stabFailures.map(m => ({ label: m, want: "-", got: "-", reason: "", F: null })));
+
+/* ---------------- 6. Blue -> Red -> Blue flow (stabilizer over real synthetic frames) ---------------- */
+console.log("== 6. Blue / Red combined flow ==");
+{
+  const frames = [];
+  const blueLm = () => buildHand({ curls: [0, CURLED, CURLED, CURLED], thumbCurl: CURLED });
+  const transitionLm = () => buildHand({ curls: [0, PARTIAL, CURLED, CURLED], thumbCurl: CURLED });
+  const redLm = () => buildHand({ curls: [0, 0, CURLED, CURLED], splay: [25, 0, 0, 0], thumbCurl: CURLED });
+  const st = new E.PoseStabilizer();
+  const seen = [];
+  const run = (n, mk) => { for (let i = 0; i < n; i++) { const r = classify(mk()); st.push(r.raw, r.conf); if (st.changed) seen.push(GNAME[st.stable]); } };
+  run(8, blueLm);
+  if (st.stable === G.BLUE) passes++; else failures.push({ label: "flow: index lifted -> blue", want: "blue", got: GNAME[st.stable], reason: "", F: null });
+  run(3, transitionLm);
+  run(8, redLm);
+  if (st.stable === G.RED) passes++; else failures.push({ label: "flow: middle lifted while index up -> red", want: "red", got: GNAME[st.stable], reason: "", F: null });
+  run(8, blueLm);
+  if (st.stable === G.BLUE) passes++; else failures.push({ label: "flow: middle released -> blue", want: "blue", got: GNAME[st.stable], reason: "", F: null });
+  console.log("   transitions observed:", seen.join(" > "));
+}
+
+/* ---------------- 7. Shuriken: horizontal palm, second-hand zone, 7-second charge ---------------- */
+console.log("== 7. Shuriken two-hand charging ==");
+function palmOf(lm) { const P = E.createPixelBuffer(); E.buildPixels(lm, VW, VH, P); return P; }
+for (const [roll, want] of [[0, false], [90, true], [75, true], [30, false]]) {
+  const P = palmOf(buildHand({ curls: [0, 0, 0, 0], thumbCurl: 0, roll }));
+  if (E.isHorizontalPalm(P) === want) passes++;
+  else failures.push({ label: `horizontal roll=${roll}`, want: String(want), got: String(!want), reason: "", F: null });
+}
+const A = { curls: [0, 0, 0, 0], thumbCurl: 0, S: 120, cx: 320, cy: 380, roll: 90 };
+const zoneCases = [
+  ["second above", { ...A, cy: 152 }, 1],
+  ["second below", { ...A, cy: 200, S: 120, cx: 320 }, 2],
+  ["second far to side", { ...A, cx: 320, cy: 152 }, 1]
+];
+{
+  const pa = palmOf(buildHand({ ...A }));
+  const hpx = 120;
+  const above = palmOf(buildHand({ curls: CURLED_ARR(), thumbCurl: CURLED, S: 120, cx: 320, cy: 152 }));
+  // Below case: first palm sits higher in frame so the second hand fits below it.
+  const paLow = palmOf(buildHand({ ...A, cy: 150 }));
+  const below = palmOf(buildHand({ curls: CURLED_ARR(), thumbCurl: CURLED, S: 120, cx: 320, cy: 378 }));
+  const side = palmOf(buildHand({ curls: CURLED_ARR(), thumbCurl: CURLED, S: 120, cx: 620, cy: 152 }));
+  const z = (p, q) => E.secondHandZone(p, q, hpx);
+  const checks = [["above", z(pa, above), 1], ["below", z(paLow, below), 2], ["side (no zone)", z(pa, side), 0]];
+  for (const [label, got, want] of checks) {
+    if (got === want) passes++;
+    else failures.push({ label: `zone ${label}`, want: String(want), got: String(got), reason: "", F: null });
+  }
+}
+
+// ChargeMeter: exact 7 s of in-zone time after the settle period, dim-to-moderate mapping, interruption.
+{
+  const m = new E.ChargeMeter();
+  let t = 1000;
+  m.update(t, true);
+  // settle 200 ms, then 7 s of charging
+  for (let i = 0; i < 175 + 5; i++) { t += 40; m.update(t, true); }   // 7.2 s in zone (200 ms settle + 7.0 s)
+  if (Math.abs(m.progress - 1) < 0.02) passes++;
+  else failures.push({ label: "charge reaches full at 7 s (+settle)", want: "~1", got: m.progress.toFixed(3), reason: "", F: null });
+
+  const m2 = new E.ChargeMeter();
+  let t2 = 0;
+  m2.update(t2, true);
+  for (let i = 0; i < 88; i++) { t2 += 40; m2.update(t2, true); } // ~3.5 s
+  if (Math.abs(m2.progress - 0.5) < 0.04) passes++;
+  else failures.push({ label: "charge half at 3.5 s", want: "~0.5", got: m2.progress.toFixed(3), reason: "", F: null });
+
+  // interruption: hold during grace, then decay
+  const p0 = m2.progress;
+  let t3 = t2;
+  for (let i = 0; i < 20; i++) { t3 += 40; m2.update(t3, false); } // 0.8 s out: inside grace
+  if (Math.abs(m2.progress - p0) < 1e-9) passes++;
+  else failures.push({ label: "interruption holds progress inside grace", want: p0.toFixed(3), got: m2.progress.toFixed(3), reason: "", F: null });
+  for (let i = 0; i < 100; i++) { t3 += 40; m2.update(t3, false); } // 4 s out: past grace, decays
+  if (m2.progress < p0 - 0.1) passes++;
+  else failures.push({ label: "interruption decays after grace", want: "< " + (p0 - 0.1).toFixed(2), got: m2.progress.toFixed(3), reason: "", F: null });
+  // re-entry resumes from the held value (no reset)
+  const m3 = new E.ChargeMeter();
+  let t4 = 0;
+  m3.update(t4, true);
+  for (let i = 0; i < 88; i++) { t4 += 40; m3.update(t4, true); }
+  const before = m3.progress;
+  for (let i = 0; i < 10; i++) { t4 += 40; m3.update(t4, false); }
+  for (let i = 0; i < 10; i++) { t4 += 40; m3.update(t4, true); }
+  if (m3.progress >= before - 1e-6) passes++;
+  else failures.push({ label: "re-entry resumes without reset", want: ">=" + before.toFixed(3), got: m3.progress.toFixed(3), reason: "", F: null });
+}
+
+/* ---------------- 8. V4 helpers: pinch, forward tilt, crossed fingers ---------------- */
+console.log("== 8. Pinch, forward tilt, crossed fingers ==");
+{
+  // Pinch: move the thumb tip onto the middle fingertip in a real synthetic hand -> ratio near 0.
+  const lm = buildHand({ curls: [0, 0, 0, 0], thumbCurl: 0 });
+  const touching = lm.map(p => ({ ...p }));
+  touching[4] = { ...touching[12] };
+  const P1 = E.createPixelBuffer(); E.buildPixels(touching, VW, VH, P1);
+  const P0 = E.createPixelBuffer(); E.buildPixels(lm, VW, VH, P0);
+  const rTouch = E.pinchRatio(P1), rOpen = E.pinchRatio(P0);
+  if (rTouch < 0.05) passes++; else failures.push({ label: "pinch touching", want: "<0.05", got: rTouch.toFixed(3), reason: "", F: null });
+  if (rOpen > 0.6) passes++; else failures.push({ label: "pinch open", want: ">0.6", got: rOpen.toFixed(3), reason: "", F: null });
+}
+{
+  // Forward tilt: tilting the hand toward the camera makes the fingertips closer than the knuckles.
+  const P0 = E.createPixelBuffer(); E.buildPixels(buildHand({ curls: [0, 0, CURLED, CURLED], thumbCurl: CURLED, tilt: 0 }), VW, VH, P0);
+  const P1 = E.createPixelBuffer(); E.buildPixels(buildHand({ curls: [0, 0, CURLED, CURLED], thumbCurl: CURLED, tilt: 40 }), VW, VH, P1);
+  const t0 = E.forwardTilt(P0), t1 = E.forwardTilt(P1);
+  if (Math.abs(t0) < 0.1) passes++; else failures.push({ label: "forward tilt flat ~0", want: "|t|<0.1", got: t0.toFixed(3), reason: "", F: null });
+  if (t1 < CONFIG.launchTilt) passes++; else failures.push({ label: "forward tilt 40deg passes launch threshold", want: `<${CONFIG.launchTilt}`, got: t1.toFixed(3), reason: "", F: null });
+}
+{
+  // Crossed fingers: index swung across the middle finger -> crossed. Apart or parallel -> not crossed.
+  const cases = [
+    ["crossed (index -30deg)", { curls: [0, 0, CURLED, CURLED], splay: [-30, 0, 0, 0], thumbCurl: CURLED }, true],
+    ["apart (index +25deg)", { curls: [0, 0, CURLED, CURLED], splay: [25, 0, 0, 0], thumbCurl: CURLED }, false],
+    ["joined parallel", { curls: [0, 0, CURLED, CURLED], thumbCurl: CURLED }, false],
+    ["index only", { curls: [0, CURLED, CURLED, CURLED], splay: [-30, 0, 0, 0], thumbCurl: CURLED }, false]
+  ];
+  for (const [label, o, want] of cases) {
+    for (const side of [1, -1]) {
+      const lm = buildHand({ ...o, side });
+      const P = E.createPixelBuffer(); E.buildPixels(lm, VW, VH, P);
+      const F = E.createFeatures(); E.analyzeHand(P, F);
+      const got = E.isCrossedFingers(P, F);
+      if (got === want) passes++;
+      else failures.push({ label: `crossed ${label} side=${side}`, want: String(want), got: String(got), reason: "", F: summarize(F) });
+    }
+  }
+}
 
 /* ---------------- report ---------------- */
 const total = passes + failures.length;
